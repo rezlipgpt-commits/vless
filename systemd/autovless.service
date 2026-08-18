@@ -1,0 +1,20 @@
+[Unit]
+Description=AutoVless v3 Telegram Panel Bot (By ARjey)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=autovless
+Group=autovless
+WorkingDirectory=/opt/autovless
+EnvironmentFile=/opt/autovless/.env
+ExecStart=/opt/autovless/venv/bin/python /opt/autovless/main.py
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+StandardOutput=append:/var/log/autovless/bot.log
+StandardError=append:/var/log/autovless/bot.err.log
+
+[Install]
+WantedBy=multi-user.target

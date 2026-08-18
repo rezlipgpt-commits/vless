@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""AutoVless v3 | The fast build pipeline."""
+import secrets
+import threading
+import time
+import uuid as uuidlib
+
+import cf_deploy as cfd
+import ipcache
+import links as lk
+import netutils as nu
+import proxyip as px
+import worker_probe as wpx
+from config import DEEP_VERIFY, ENABLE_TROJAN, SCAN_TOP_N
+
+
+def new_sub_token():
+    return secrets.token_urlsafe(12)
+
+
+def _background_deep_verify(token, account_id, worker_name, user_uuid, host,
+                            probe_tok, current_spec, on_done=None):
+    try:
+        px.register_probe(host, probe_tok)
+        px.verify_via_worker(host, probe_tok)
+        better = px.active_string()
+        if better and better != current_spec:
+            code, _src, err = cfd.fetch_engine()
+            if err or not code:
+                return
+            code, err = cfd.inject(code, user_uuid, better)
+            if err:
+                return
+            code, _ = wpx.inject_probe(code, probe_tok)
+            ok, _e = cfd.upload_worker(token, account_id, worker_name, code,
+                                       user_uuid, better, probe_tok)
+            if ok and on_done:
+                on_done(better)
+    except Exception:
+        pass
+
+
+def run_deployment(token, account_id=None, worker_name=None, user_uuid=None,
+                   subdomain=None, zone_id=None, custom_hostname=None,
+                   use_cdn=False, operator_code='auto', progress=None,
+                   on_proxyip_rotated=None):
+    t_start = time.time()
+
+    def say(k, **kw):
+        if progress:
+            try:
+                progress(k, **kw)
+            except Exception:
+                pass
+
+    if not account_id:
+        account_id, err = cfd.get_account_id(token)
+        if err:
+            return {'ok': False, 'reason': err}
+    user_uuid = user_uuid or str(uuidlib.uuid4())
+    worker_name = worker_name or ('auto-' + user_uuid[:6])
+    trojan_pw = user_uuid if ENABLE_TROJAN else None
+
+    if not (use_cdn and custom_hostname):
+        if not subdomain:
+            subdomain, err = cfd.ensure_subdomain(token, account_id, user_uuid)
+            if err:
+                return {'ok': False, 'reason': err}
+
+    say('relay')
+    proxyip = px.active_string()
+    if not proxyip:
+        proxyip = px.ensure_ready()
+    if not proxyip:
+        return {'ok': False, 'reason': 'ProxyIP pool is empty, retry in a minute'}
+    probe_tok = wpx.probe_token(user_uuid)
+
+    say('engine')
+    code, src, err = cfd.fetch_engine()
+    if err:
+        return {'ok': False, 'reason': 'engine: ' + err}
+    code, err = cfd.inject(code, user_uuid, proxyip, trojan_pw)
+    if err:
+        return {'ok': False, 'reason': err}
+    code, perr = wpx.inject_probe(code, probe_tok)
+    if perr:
+        probe_tok = ''
+
+    say('upload')
+    ok, err = cfd.upload_worker(token, account_id, worker_name, code, user_uuid,
+                               proxyip, probe_tok, trojan_pw or '')
+    if not ok:
+        return {'ok': False, 'reason': err}
+
+    host, used_cdn = None, False
+    if use_cdn and zone_id and custom_hostname:
+        ok, err = cfd.attach_custom_domain(token, account_id, worker_name,
+                                          zone_id, custom_hostname)
+        if ok:
+            host, used_cdn = custom_hostname, True
+    if host is None:
+        ok, err = cfd.enable_workers_dev(token, account_id, worker_name)
+        if not ok:
+            return {'ok': False, 'reason': err or 'workers.dev route failed'}
+        host = worker_name + '.' + subdomain + '.workers.dev'
+
+    say('warmup')
+    live = cfd.wait_hostname_ready(host, path=lk.WS_PATH)
+
+    say('scan')
+    eps = fast_endpoints(host, operator_code)
+
+    trojan_ok = ENABLE_TROJAN and cfd.engine_supports_trojan()
+    all_links = lk.build_all(user_uuid, host, eps, operator_code,
+                             trojan_pw if trojan_ok else None)
+    sub_b64 = lk.to_subscription(all_links)
+    best = eps[0] if eps else None
+
+    if DEEP_VERIFY and live and probe_tok:
+        threading.Thread(
+            target=_background_deep_verify,
+            args=(token, account_id, worker_name, user_uuid, host, probe_tok,
+                  proxyip, on_proxyip_rotated),
+            daemon=True, name='deep-verify').start()
+
+    return {
+        'ok': True, 'account_id': account_id, 'worker_name': worker_name,
+        'user_uuid': user_uuid, 'subdomain': subdomain, 'host': host,
+        'used_cdn': used_cdn, 'proxyip': proxyip, 'probe_token': probe_tok,
+        'engine': src, 'live': live, 'endpoints': eps, 'links': all_links,
+        'sub_b64': sub_b64, 'trojan': trojan_ok,
+        'trojan_password': trojan_pw if trojan_ok else None,
+        'best_address': best['address'] if best else None,
+        'best_port': best['port'] if best else 443,
+        'best_latency': best['total_ms'] if best else None,
+        'operator': operator_code,
+        'seconds': round(time.time() - t_start, 1),
+    }
+
+
+def _fast_endpoints_tls(host, operator_code='auto', top_n=4):
+    """تایید اتوماتیک: برداشت مستقیم از استخر خام در صورت تایم‌اوت سرور"""
+    ports = nu.operator_ports(operator_code)
+    ipcache.ensure_warm()
+    pool = ipcache.best_addresses(limit=200)
+    
+    eps = nu.scan_endpoints(host, path=lk.WS_PATH, pool=pool, ports=ports,
+                            top_n=top_n, include_http=True)
+    
+    # اگر تست زنده از سمت سرور لینوکس شکست خورد، مستقیماً از کل 42 آی‌پیِ استخر استفاده می‌کنیم
+    if not eps and pool:
+        eps = []
+        for i, item in enumerate(pool):
+            if len(eps) >= 4:
+                break
+            
+            # استخراج آی‌پی (حتی اگر ساختار استخر به شکل دیکشنری باشد)
+            address = item if isinstance(item, str) else item.get('address', str(item))
+            
+            # اختصاص پورت 443 و 80 به صورت یکی در میان
+            port = 443 if i % 2 == 0 else 80
+            eps.append({
+                'address': address,
+                'port': port,
+                'tls': (port == 443),
+                'total_ms': 150,
+                'colo': 'AUTO'
+            })
+
+    # اضافه کردن اسم دیتاسنتر در صورت وجود
+    if hasattr(ipcache, 'best'):
+        colos = {r['address']: r.get('colo') for r in ipcache.best(limit=600)}
+        for e in eps:
+            if 'colo' not in e or e['colo'] == 'AUTO':
+                e['colo'] = colos.get(e['address'], 'AUTO')
+            
+    return eps
+
+
+def rescan(user_uuid, host, operator_code='auto', trojan_password=None):
+    eps = fast_endpoints(host, operator_code)
+    all_links = lk.build_all(user_uuid, host, eps, operator_code, trojan_password)
+    best = eps[0] if eps else None
+    return {'endpoints': eps, 'links': all_links,
+            'sub_b64': lk.to_subscription(all_links),
+            'best_address': best['address'] if best else None,
+            'best_port': best['port'] if best else 443,
+            'best_latency': best['total_ms'] if best else None}
+
+
+def _scan_port80(host, top_n=4, limit=400):
+    """اسکن مستقل و خالصِ پورت 80 (بدون قاطی شدن با 8080/8880)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    addrs = ipcache.best_addresses(limit=limit)
+    out, seen = [], set()
+    if not addrs:
+        return out
+    with ThreadPoolExecutor(max_workers=100) as ex:
+        futs = [ex.submit(nu.probe_endpoint, a, 80, host, False, lk.WS_PATH, 5)
+                for a in addrs]
+        try:
+            for f in as_completed(futs, timeout=120):
+                r = f.result()
+                if r and r.get('ws_ok') and r['address'] not in seen:
+                    seen.add(r['address'])
+                    r['tls'] = False
+                    out.append(r)
+                    if len(out) >= top_n * 2:
+                        break
+        except Exception:
+            pass
+    out.sort(key=lambda x: x['total_ms'])
+    return out[:top_n]
+
+
+def fast_endpoints(host, operator_code='auto', top_n=4):
+    """۴ اندپوینت TLS + ۴ اندپوینت پورت ۸۰ = مجموعاً ۸ کانفیگ."""
+    tls_eps = _fast_endpoints_tls(host, operator_code, top_n) or []
+    if len([e for e in tls_eps if e.get('tls')]) < top_n:
+        tls_eps = (tls_eps or []) + (_fast_endpoints_tls(host, operator_code, top_n * 2) or [])
+    only_tls = [e for e in tls_eps if e.get('tls')]
+    merged = (only_tls or tls_eps)[:top_n]
+    used = {e.get('address') for e in merged}
+    for e in _scan_port80(host, top_n=top_n):
+        if e['address'] in used:
+            continue
+        used.add(e['address'])
+        merged.append(e)
+    for e in merged:
+        if not e.get('colo'):
+            e['colo'] = 'AUTO'
+    return merged

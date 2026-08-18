@@ -1,0 +1,712 @@
+# -*- coding: utf-8 -*-
+"""AutoVless v3 | Telegram panel bot (Pyrogram).
+
+همه‌ی کارهای سنگین با asyncio.to_thread اجرا می‌شوند تا ایونت‌لوپ قفل نشود
+(اشکال بزرگ نسخه‌ی قبلی همین بود: اسکن blocking داخل هندلر async).
+"""
+import asyncio
+import io
+import json
+import time
+import uuid as uuidlib
+
+import qrcode
+from pyrogram import Client, enums, filters
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+import autoheal
+import cf_deploy as cfd
+import db
+import ipcache
+import links as lk
+import netutils as nu
+import pages
+import pipeline as pl
+import proxyip as px
+import texts as tx
+from config import (ADMINS, API_HASH, API_ID, BOT_TOKEN, BRAND, CHANNEL_ID,
+                    FORCE_JOIN, PUBLIC_BASE_URL, SUPPORT_ID, TARGET_PING_MS)
+from texts import BTN
+
+app = Client('autovless_v3', api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+states = {}
+building = set()
+
+TOKEN_URL = ('https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys='
+             '%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D'
+             '%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D'
+             '%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D'
+             '%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%5D'
+             '&accountId=*&zoneId=all&name=AutoVless')
+
+
+# ----------------------------------------------------------------- helpers
+def snapshot():
+    return {'cache': ipcache.stats(), 'pool': px.stats(), 'stats': db.counters()}
+
+
+def L(uid):
+    return db.lang_of(uid)
+
+
+async def is_member(client, uid):
+    if not FORCE_JOIN or not CHANNEL_ID:
+        return True
+    if uid in ADMINS:
+        return True
+    try:
+        m = await client.get_chat_member(CHANNEL_ID, uid)
+        return m.status in (enums.ChatMemberStatus.MEMBER,
+                            enums.ChatMemberStatus.ADMINISTRATOR,
+                            enums.ChatMemberStatus.OWNER)
+    except Exception:
+        return False
+
+
+def kb_join(lang):
+    b = BTN[lang]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(b['join'], url='https://t.me/' + CHANNEL_ID.lstrip('@'))],
+        [InlineKeyboardButton(b['joined'], callback_data='check_join')],
+    ])
+
+
+def kb_main(lang, has_panel):
+    b = BTN[lang]
+    rows = [[InlineKeyboardButton(b['build'], callback_data='build')]]
+    if has_panel:
+        rows.append([InlineKeyboardButton(b['manage'], callback_data='panel')])
+    rows += [
+        [InlineKeyboardButton(b['guide'], callback_data='guide'),
+         InlineKeyboardButton(b['apps'], callback_data='apps')],
+        [InlineKeyboardButton(b['operator'], callback_data='op'),
+         InlineKeyboardButton(b['status'], callback_data='status')],
+        [InlineKeyboardButton(b['donate'], callback_data='donate'),
+         InlineKeyboardButton(b['support'], callback_data='support')],
+        [InlineKeyboardButton(b['lang'],
+                              callback_data='lang_' + ('en' if lang == 'fa' else 'fa'))],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def kb_panel(lang):
+    b = BTN[lang]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(b['sub'], callback_data='sub'),
+         InlineKeyboardButton(b['qr'], callback_data='qr')],
+        [InlineKeyboardButton(b['configs'], callback_data='configs'),
+         InlineKeyboardButton(b['clash'], callback_data='clash')],
+        [InlineKeyboardButton(b['rescan'], callback_data='rescan'),
+         InlineKeyboardButton(b['ping'], callback_data='ping')],
+        [InlineKeyboardButton(b['rebuild'], callback_data='rebuild')],
+        [InlineKeyboardButton(b['delete'], callback_data='del_ask')],
+        [InlineKeyboardButton(b['back'], callback_data='home')],
+    ])
+
+
+def kb_back(lang, to='home'):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(BTN[lang]['back'],
+                                                      callback_data=to)]])
+
+
+def kb_apps(lang):
+    rows = [
+        [InlineKeyboardButton('🤖 Android', callback_data='app_android'),
+         InlineKeyboardButton('🍏 iOS', callback_data='app_ios')],
+        [InlineKeyboardButton('🪟 Windows', callback_data='app_windows'),
+         InlineKeyboardButton('💻 macOS', callback_data='app_mac')],
+        [InlineKeyboardButton('🐧 Linux', callback_data='app_linux'),
+         InlineKeyboardButton('📺 TV / Router', callback_data='app_other')],
+        [InlineKeyboardButton(BTN[lang]['back'], callback_data='home')],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def kb_operators(lang, current):
+    rows, buf = [], []
+    for code, meta in nu.OPERATORS.items():
+        label = meta['emoji'] + ' ' + (meta['fa'] if lang == 'fa' else meta['label'])
+        if code == current:
+            label = '✅ ' + label
+        buf.append(InlineKeyboardButton(label, callback_data='setop_' + code))
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+    rows.append([InlineKeyboardButton(BTN[lang]['back'], callback_data='home')])
+    return InlineKeyboardMarkup(rows)
+
+
+def kb_cdn(lang):
+    b = BTN[lang]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(b['cdn'], callback_data='cdn_yes')],
+        [InlineKeyboardButton(b['wdev'], callback_data='cdn_no')],
+    ])
+
+
+async def edit(msg, text, kb=None):
+    try:
+        await msg.edit_text(text, reply_markup=kb, disable_web_page_preview=True,
+                            parse_mode=enums.ParseMode.HTML)
+    except Exception:
+        try:
+            await msg.reply_text(text, reply_markup=kb, disable_web_page_preview=True,
+                                 parse_mode=enums.ParseMode.HTML)
+        except Exception:
+            pass
+
+
+def qr_image(data, name='autovless.png'):
+    qr = qrcode.QRCode(version=None, box_size=10, border=3,
+                       error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(data)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color='black', back_color='white')
+    bio = io.BytesIO()
+    bio.name = name
+    img.save(bio, 'PNG')
+    bio.seek(0)
+    return bio
+
+
+def sub_url(row):
+    if PUBLIC_BASE_URL and row.get('sub_token'):
+        return PUBLIC_BASE_URL + '/sub/' + row['sub_token']
+    return None
+
+
+# ------------------------------------------------------------------ /start
+@app.on_message(filters.command('start') & filters.private)
+async def cmd_start(client, message):
+    uid = message.from_user.id
+    db.touch(uid, message.from_user.username)
+    lang = L(uid)
+    if not await is_member(client, uid):
+        await message.reply_text(tx.FORCE_JOIN[lang], reply_markup=kb_join(lang),
+                                 parse_mode=enums.ParseMode.HTML)
+        return
+    name = message.from_user.first_name or 'friend'
+    st = await asyncio.to_thread(snapshot)
+    await message.reply_text(tx.welcome(lang, name, st),
+                             reply_markup=kb_main(lang, bool(db.panel_of(uid))),
+                             parse_mode=enums.ParseMode.HTML,
+                             disable_web_page_preview=True)
+
+
+@app.on_message(filters.command('help') & filters.private)
+async def cmd_help(client, message):
+    lang = L(message.from_user.id)
+    await message.reply_text(pages.guide(lang), reply_markup=kb_back(lang),
+                            parse_mode=enums.ParseMode.HTML,
+                            disable_web_page_preview=True)
+
+
+@app.on_message(filters.command(['apps', 'clients']) & filters.private)
+async def cmd_apps(client, message):
+    lang = L(message.from_user.id)
+    await message.reply_text(pages.apps_home(lang), reply_markup=kb_apps(lang),
+                            parse_mode=enums.ParseMode.HTML,
+                            disable_web_page_preview=True)
+
+
+@app.on_message(filters.command(['status', 'ping']) & filters.private)
+async def cmd_status(client, message):
+    lang = L(message.from_user.id)
+    st = await asyncio.to_thread(snapshot)
+    await message.reply_text(pages.status(lang, st), reply_markup=kb_back(lang),
+                            parse_mode=enums.ParseMode.HTML)
+
+
+@app.on_message(filters.command('donate') & filters.private)
+async def cmd_donate(client, message):
+    lang = L(message.from_user.id)
+    await message.reply_text(pages.donate(lang), reply_markup=kb_back(lang),
+                            parse_mode=enums.ParseMode.HTML)
+
+
+# ------------------------------------------------------- admin commands
+@app.on_message(filters.command('pool') & filters.private)
+async def cmd_pool(client, message):
+    uid = message.from_user.id
+    if ADMINS and uid not in ADMINS:
+        return
+    rep = await asyncio.to_thread(px.report)
+    cache = await asyncio.to_thread(ipcache.last_cycle)
+    rows = ['🛠 <b>Admin · engine report</b>', tx.LINE,
+            '⚡️ clean-ip: total <b>' + str(cache.get('total')) + '</b> · alive <b>'
+            + str(cache.get('alive')) + '</b> · fast <b>' + str(cache.get('fast'))
+            + '</b> · best <b>' + str(cache.get('best_ms')) + 'ms</b>',
+            '🔁 last cache cycle: tested <b>' + str(cache.get('tested'))
+            + '</b> passed <b>' + str(cache.get('passed')) + '</b> in <b>'
+            + str(cache.get('seconds')) + 's</b>',
+            '🛡️ relays: ' + json.dumps(rep['pool']),
+            '🏥 autoheal: ' + json.dumps(autoheal.status()),
+            '🎯 active relay: <code>' + (rep.get('active') or '-') + '</code>', '',
+            '<b>Top relays</b>']
+    for r in rep['relays'][:8]:
+        rows.append('· <code>' + r['host'] + ':' + str(r['port']) + '</code> score '
+                    + str(round(r['score'] or 0, 2)) + ' · ' + str(r['ms']) + 'ms'
+                    + (' ✅worker' if r['worker_ok'] else ''))
+    await message.reply_text(tx.sign('\n'.join(rows)), parse_mode=enums.ParseMode.HTML)
+
+
+@app.on_message(filters.command('refresh') & filters.private)
+async def cmd_refresh(client, message):
+    uid = message.from_user.id
+    if ADMINS and uid not in ADMINS:
+        return
+    m = await message.reply_text('🔄 در حال تازه‌سازی استخر ...')
+    c = await asyncio.to_thread(ipcache.cycle)
+    p = await asyncio.to_thread(px.cycle)
+    await edit(m, tx.sign('✅ <b>استخر تازه شد</b>\n' + tx.LINE
+                          + '\n⚡️ clean-ip: ' + json.dumps(ipcache.stats())
+                          + '\n🛡️ relays: ' + json.dumps(px.stats())))
+
+
+@app.on_message(filters.command('stats') & filters.private)
+async def cmd_stats(client, message):
+    uid = message.from_user.id
+    if ADMINS and uid not in ADMINS:
+        return
+    st = await asyncio.to_thread(snapshot)
+    await message.reply_text(pages.status(L(uid), st), parse_mode=enums.ParseMode.HTML)
+
+
+# ------------------------------------------------------------- navigation
+@app.on_callback_query()
+async def router(client, cq):
+    uid = cq.from_user.id
+    data = cq.data or ''
+    db.touch(uid, cq.from_user.username)
+    lang = L(uid)
+    b = BTN[lang]
+
+    if data == 'check_join':
+        if await is_member(client, uid):
+            st = await asyncio.to_thread(snapshot)
+            await edit(cq.message, tx.welcome(lang, cq.from_user.first_name or '', st),
+                       kb_main(lang, bool(db.panel_of(uid))))
+        else:
+            await cq.answer('❌', show_alert=True)
+        return
+
+    if FORCE_JOIN and not await is_member(client, uid):
+        await edit(cq.message, tx.FORCE_JOIN[lang], kb_join(lang))
+        return
+
+    if data.startswith('lang_'):
+        lang = data.split('_', 1)[1]
+        db.update(uid, lang=lang)
+        st = await asyncio.to_thread(snapshot)
+        await edit(cq.message, tx.welcome(lang, cq.from_user.first_name or '', st),
+                   kb_main(lang, bool(db.panel_of(uid))))
+        return
+
+    if data == 'home':
+        st = await asyncio.to_thread(snapshot)
+        await edit(cq.message, tx.welcome(lang, cq.from_user.first_name or '', st),
+                   kb_main(lang, bool(db.panel_of(uid))))
+        return
+
+    if data == 'guide':
+        await edit(cq.message, pages.guide(lang), kb_back(lang))
+        return
+
+    if data == 'apps':
+        await edit(cq.message, pages.apps_home(lang), kb_apps(lang))
+        return
+
+    if data.startswith('app_'):
+        key = data.split('_', 1)[1]
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(b['back'], callback_data='apps')]])
+        await edit(cq.message, pages.apps_platform(key, lang), kb)
+        return
+
+    if data == 'donate':
+        await edit(cq.message, pages.donate(lang), kb_back(lang))
+        return
+
+    if data == 'support':
+        states[uid] = {'mode': 'await_support_msg'}
+        text = ('📞 <b>ارتباط با پشتیبانی</b>\n' + tx.LINE + '\nلطفاً پیام، سوال یا مشکل خود را در قالب یک پیام متنی بفرستید. پیام بعدی شما مستقیماً برای مدیریت ارسال خواهد شد.' if lang == 'fa' else '📞 <b>Support</b>\n' + tx.LINE + '\nPlease send your message or question in a single text message. It will be forwarded to the admin.')
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(b['back'], callback_data='home')]])
+        await edit(cq.message, tx.sign(text), kb)
+        return
+
+    if data == 'status':
+        await cq.answer('⚡️')
+        st = await asyncio.to_thread(snapshot)
+        await edit(cq.message, pages.status(lang, st), kb_back(lang))
+        return
+
+    if data == 'op':
+        cur = db.operator_of(uid)
+        meta = nu.operator(cur)
+        label = meta['fa'] if lang == 'fa' else meta['label']
+        await edit(cq.message, pages.operator_page(lang, label),
+                   kb_operators(lang, cur))
+        return
+
+    if data.startswith('setop_'):
+        code = data.split('_', 1)[1]
+        db.update(uid, operator=code)
+        meta = nu.operator(code)
+        label = meta['fa'] if lang == 'fa' else meta['label']
+        await cq.answer('✅ ' + label)
+        await edit(cq.message, pages.operator_page(lang, label),
+                   kb_operators(lang, code))
+        return
+
+    # ------------------------------------------------------- build flow
+    if data in ('build', 'rebuild'):
+        if uid in building:
+            await cq.answer('⏳', show_alert=True)
+            return
+        states[uid] = {'mode': 'await_token', 'rebuild': data == 'rebuild'}
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton('☁️ ثبت نام در کلودفلر', url='https://dash.cloudflare.com/sign-up')],
+            [InlineKeyboardButton(b['token'], url=TOKEN_URL)],
+            [InlineKeyboardButton(b['back'], callback_data='home')]])
+        await edit(cq.message, tx.TOKEN_ASK[lang], kb)
+        return
+
+    if data in ('cdn_yes', 'cdn_no'):
+        stt = states.get(uid) or {}
+        token = stt.get('token')
+        if not token:
+            await cq.answer('❌', show_alert=True)
+            return
+        use_cdn = data == 'cdn_yes'
+        zone = stt.get('zone') or {}
+        await start_build(client, cq.message, uid, token,
+                          zone_id=zone.get('id') if use_cdn else None,
+                          custom_hostname=zone.get('name') if use_cdn else None,
+                          use_cdn=use_cdn)
+        return
+
+    # ------------------------------------------------------- panel menu
+    row = db.panel_of(uid)
+    if data in ('panel', 'sub', 'qr', 'configs', 'clash', 'rescan', 'ping',
+                'del_ask', 'del_yes') and not row:
+        await cq.answer('❌ ' + ('هنوز پنلی نساخته‌ای' if lang == 'fa'
+                                else 'No panel yet'), show_alert=True)
+        return
+
+    if data == 'panel':
+        st = await asyncio.to_thread(snapshot)
+        await edit(cq.message, tx.panel_home(lang, row, st), kb_panel(lang))
+        return
+
+    if data == 'sub':
+        url = sub_url(row)
+        body = ['🔗 <b>لینک اشتراک</b>' if lang == 'fa' else '🔗 <b>Subscription</b>',
+                tx.LINE]
+        if url:
+            body += ['<code>' + url + '</code>', '',
+                     ('در برنامه از <code>Add from URL</code> واردش کن. با هر بار '
+                      'اسکن مجدد، خودکار آپدیت می‌شود. ♻️' if lang == 'fa' else
+                      'Import via <code>Add from URL</code>. Auto-updates. ♻️')]
+        else:
+            body += ['<code>' + (row.get('sub_b64') or '') + '</code>', '',
+                     ('این محتوای Base64 اشتراک است. برای لینک آنلاین، '
+                      '<code>PUBLIC_BASE_URL</code> را روی سرور ست کن.'
+                      if lang == 'fa' else
+                      'Base64 subscription payload. Set <code>PUBLIC_BASE_URL</code> '
+                      'for a hosted link.')]
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(b['back'], callback_data='panel')]])
+        await edit(cq.message, tx.sign('\n'.join(body)), kb)
+        return
+
+    if data == 'configs':
+        items = db.links_of(uid)
+        if not items:
+            await cq.answer('❌', show_alert=True)
+            return
+        head = ('📝 <b>کانفیگ‌های تکی</b>\n' + tx.LINE + '\nروی هر کانفیگ بزن تا کپی شود، '
+                'بعد در کلاینت <code>Import from clipboard</code>. ⚡️\n\n'
+                if lang == 'fa' else
+                '📝 <b>Single configs</b>\n' + tx.LINE + '\nTap to copy, then import '
+                'from clipboard. ⚡️\n\n')
+        chunk = head + '\n\n'.join('<code>' + x + '</code>' for x in items[:12])
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(b['back'], callback_data='panel')]])
+        await edit(cq.message, tx.sign(chunk), kb)
+        return
+
+    if data == 'clash':
+        items = db.links_of(uid)
+        eps = []
+        try:
+            eps = json.loads(row.get('links_json') or '[]')
+        except Exception:
+            eps = []
+        meta = [{'address': row.get('best_address') or row.get('worker_host'),
+                 'port': row.get('best_port') or 443,
+                 'uuid': row.get('user_uuid'), 'tls': True}]
+        yml = lk.clash_yaml(meta, row.get('worker_host'))
+        bio = io.BytesIO(yml.encode('utf-8'))
+        bio.name = 'autovless.yaml'
+        await client.send_document(uid, bio, caption=tx.sign(
+            '🧩 <b>Clash / Mihomo</b>\n' + tx.LINE + '\nاین فایل را در Stash، FlClash '
+            'یا Karing ایمپورت کن.' if lang == 'fa' else
+            '🧩 <b>Clash / Mihomo</b> profile. Import in Stash / FlClash / Karing.'),
+            parse_mode=enums.ParseMode.HTML)
+        await cq.answer('✅')
+        return
+
+    if data == 'qr':
+        target = sub_url(row) or (db.links_of(uid) or [''])[0]
+        if not target:
+            await cq.answer('❌', show_alert=True)
+            return
+        bio = await asyncio.to_thread(qr_image, target)
+        await client.send_photo(uid, bio, caption=tx.sign(
+            '📷 <b>بارکد اشتراک</b>\n' + tx.LINE + '\nدر برنامه گزینه‌ی '
+            '<code>Scan QR</code> را بزن. 📱' if lang == 'fa' else
+            '📷 <b>Subscription QR</b> — use <code>Scan QR</code> in your client.'),
+            parse_mode=enums.ParseMode.HTML)
+        await cq.answer('✅')
+        return
+
+    if data == 'ping':
+        await cq.answer('📡')
+        m = await cq.message.reply_text('📡 ' + ('در حال تست زنده ...' if lang == 'fa'
+                                                else 'Live testing ...'))
+        host = row.get('worker_host')
+        addr = row.get('best_address') or host
+        port = row.get('best_port') or 443
+        r = await asyncio.to_thread(nu.probe_endpoint, addr, port, host, True,
+                                    lk.WS_PATH, 3.0)
+        h = await asyncio.to_thread(nu.quick_health, host, lk.WS_PATH, 1)
+        ok = '🟢' if r else '🔴'
+        txt = ['📡 <b>تست زنده</b>' if lang == 'fa' else '📡 <b>Live test</b>', tx.LINE,
+               '├ ' + ok + ' اندپوینت: <code>' + str(addr) + ':' + str(port) + '</code>',
+               '├ ⏱ پینگ: <b>' + (str(r['total_ms']) + ' ms' if r else '-') + '</b>',
+               '└ 🌐 دامنه ورکر: ' + ('🟢 سالم' if h else '🔴 پاسخ نداد')]
+        if not r:
+            txt.append('')
+            txt.append('⚡️ ' + ('یک بار «اسکن مجدد آی‌پی تمیز» بزن.' if lang == 'fa'
+                                else 'Try Rescan Clean IP.'))
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(b['rescan'], callback_data='rescan')],
+                                   [InlineKeyboardButton(b['back'], callback_data='panel')]])
+        await edit(m, tx.sign('\n'.join(txt)), kb)
+        return
+
+    if data == 'rescan':
+        if uid in building:
+            await cq.answer('⏳', show_alert=True)
+            return
+        building.add(uid)
+        try:
+            await cq.answer('⚡️')
+            m = await cq.message.reply_text(
+                '📡 ' + ('در حال یافتن سریع‌ترین آی‌پی‌های تمیز ...' if lang == 'fa'
+                        else 'Finding the fastest clean IPs ...'))
+            t0 = time.time()
+            res = await asyncio.to_thread(
+                pl.rescan, row.get('user_uuid'), row.get('worker_host'),
+                db.operator_of(uid),
+                row.get('user_uuid') if cfd.engine_supports_trojan() else None)
+            if not res['endpoints']:
+                await edit(m, tx.sign(
+                    '😕 ' + ('هیچ اندپوینت سالمی پیدا نشد. چند دقیقه بعد دوباره '
+                             'امتحان کن یا دامنه اختصاصی بزن.' if lang == 'fa' else
+                             'No healthy endpoint found. Try again shortly.')),
+                    kb_panel(lang))
+                return
+            db.update(uid, links_json=json.dumps(res['links']),
+                      sub_b64=res['sub_b64'], best_address=res['best_address'],
+                      best_port=res['best_port'], best_latency=res['best_latency'])
+            db.log_event(uid, 'rescan', round(time.time() - t0, 1))
+            fast = len([e for e in res['endpoints']
+                        if (e.get('total_ms') or 999) <= TARGET_PING_MS])
+            body = ['⚡️ <b>آی‌پی‌ها آپدیت شدند!</b>' if lang == 'fa'
+                    else '⚡️ <b>Endpoints updated!</b>', tx.LINE,
+                    '├ 🏆 بهترین پینگ: <b>' + str(res['best_latency']) + ' ms</b>',
+                    '├ 🚀 زیر ' + str(TARGET_PING_MS) + 'ms: <b>' + str(fast) + '</b>',
+                    '├ 📦 کانفیگ‌ها: <b>' + str(len(res['links'])) + '</b>',
+                    '└ ⏱ زمان: <b>' + str(round(time.time() - t0, 1)) + ' ثانیه</b>', '',
+                    '🔗 لینک اشتراکت خودکار آپدیت شد، در کلاینت فقط Update بزن.']
+            await edit(m, tx.sign('\n'.join(body)), kb_panel(lang))
+        finally:
+            building.discard(uid)
+        return
+
+    if data == 'del_ask':
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(b['yes'], callback_data='del_yes')],
+            [InlineKeyboardButton(b['no'], callback_data='panel')]])
+        await edit(cq.message, tx.sign(
+            '⚠️ <b>حذف پنل</b>\n' + tx.LINE + '\nورکر از اکانت کلودفلر تو حذف می‌شود و '
+            'همه‌ی کانفیگ‌ها از کار می‌افتند. مطمئنی؟' if lang == 'fa' else
+            '⚠️ <b>Delete panel</b>\nThe worker will be removed from your Cloudflare '
+            'account and all configs will stop working. Sure?'), kb)
+        return
+
+    if data == 'del_yes':
+        await cq.answer('🗑')
+        await asyncio.to_thread(cfd.delete_worker, row['api_token'],
+                                row['account_id'], row['worker_name'])
+        px.unregister_probe(row.get('worker_host'))
+        db.clear_panel(uid)
+        st = await asyncio.to_thread(snapshot)
+        await edit(cq.message, tx.sign(
+            '🗑 <b>پنل حذف شد.</b>\nهر وقت خواستی دوباره بساز. 🌱' if lang == 'fa'
+            else '🗑 <b>Panel deleted.</b>'), kb_main(lang, False))
+        return
+
+    await cq.answer()
+
+
+# ----------------------------------------------------------- token input & support
+@app.on_message(filters.private & filters.text)
+async def on_text(client, message):
+    uid = message.from_user.id
+    stt = states.get(uid)
+    lang = L(uid)
+
+    # --- بخش پشتیبانی ---
+    if stt and stt.get('mode') == 'await_support_msg':
+        user_info = f"👤 کاربر: {message.from_user.first_name}\nآیدی: <code>{uid}</code>\nیوزرنیم: @{message.from_user.username or 'ندارد'}\n\n📝 متن پیام:\n{message.text}"
+        
+        sent = False
+        for adm in ADMINS:
+            try:
+                await client.send_message(adm, user_info)
+                sent = True
+            except Exception:
+                pass
+                
+        states.pop(uid, None)
+        
+        if sent:
+            text = '✅ پیام شما با موفقیت به مدیریت ارسال شد و در اسرع وقت بررسی می‌شود.' if lang == 'fa' else '✅ Your message was successfully sent to the admin.'
+        else:
+            text = '❌ خطایی در ارسال پیام رخ داد. لطفاً مطمئن شوید آیدی ادمین به درستی تنظیم شده است.' if lang == 'fa' else '❌ Error sending message. Please ensure admin ID is set correctly.'
+            
+        await message.reply_text(tx.sign(text), reply_markup=kb_main(lang, bool(db.panel_of(uid))), parse_mode=enums.ParseMode.HTML)
+        return
+
+    # --- بخش ساخت پنل (توکن) ---
+    if not stt or stt.get('mode') != 'await_token':
+        return
+        
+    token = (message.text or '').strip()
+    if len(token) < 30 or ' ' in token:
+        await message.reply_text(tx.sign(
+            '❌ <b>توکن نامعتبر است.</b>\nفقط رشته‌ی توکن را بفرست (بدون فاصله).'
+            if lang == 'fa' else '❌ <b>Invalid token.</b>'),
+            parse_mode=enums.ParseMode.HTML)
+        return
+    try:
+        await message.delete()      # توکن در چت نماند
+    except Exception:
+        pass
+
+    m = await message.reply_text('🔎 ' + ('در حال بررسی توکن ...' if lang == 'fa'
+                                         else 'Validating token ...'))
+    account_id, err = await asyncio.to_thread(cfd.get_account_id, token)
+    if err:
+        await edit(m, tx.sign('❌ <b>توکن قبول نشد:</b> <code>' + str(err) + '</code>'
+                              if lang == 'fa' else
+                              '❌ <b>Token rejected:</b> <code>' + str(err) + '</code>'),
+                   kb_back(lang))
+        states.pop(uid, None)
+        return
+
+    zones = await asyncio.to_thread(cfd.get_zones, token)
+    stt['token'] = token
+    stt['account_id'] = account_id
+    if zones:
+        stt['zone'] = {'id': zones[0]['id'], 'name': zones[0]['name']}
+        await edit(m, tx.sign(
+            '🌐 <b>دامنه پیدا شد:</b> <code>' + zones[0]['name'] + '</code>\n' + tx.LINE
+            + '\nکانفیگ را پشت <b>دامنه‌ی خودت</b> بسازم یا روی '
+            '<code>workers.dev</code> رایگان؟\n\n'
+            '💡 <b>شدیداً دامنه‌ی خودت را انتخاب کن</b>: دامنه‌های workers.dev روی SNI '
+            'فیلتر می‌شوند و پایداری‌شان چند برابر کمتر است.'
+            if lang == 'fa' else
+            '🌐 <b>Domain found:</b> <code>' + zones[0]['name'] + '</code>\n'
+            'Use your own domain (CDN) or free workers.dev?\n\n'
+            '💡 Strongly prefer your own domain.'), kb_cdn(lang))
+        return
+    await start_build(client, m, uid, token, use_cdn=False)
+
+
+async def start_build(client, msg, uid, token, zone_id=None, custom_hostname=None,
+                     use_cdn=False):
+    lang = L(uid)
+    if uid in building:
+        return
+    building.add(uid)
+    states.pop(uid, None)
+    done = []
+    loop = asyncio.get_running_loop()
+    last = {'k': None, 'ts': 0}
+
+    def progress(k, **kw):
+        if k == last['k']:
+            return
+        if last['k']:
+            done.append(last['k'])
+        last['k'] = k
+        text = tx.progress_block(lang, done, k)
+        asyncio.run_coroutine_threadsafe(edit(msg, text), loop)
+
+    def rotated(spec):
+        db.update(uid, proxyip=spec)
+
+    t0 = time.time()
+    try:
+        res = await asyncio.to_thread(
+            pl.run_deployment, token, None, None, None, None, zone_id,
+            custom_hostname, use_cdn, db.operator_of(uid), progress, rotated)
+    except Exception as e:
+        building.discard(uid)
+        await edit(msg, tx.sign('❌ <b>خطای غیرمنتظره:</b> <code>' + str(e)[:150]
+                                + '</code>'), kb_back(lang))
+        return
+    finally:
+        building.discard(uid)
+
+    if not res.get('ok'):
+        await edit(msg, tx.sign(
+            '❌ <b>دیپلوی ناموفق بود.</b>\n' + tx.LINE + '\nدلیل: <code>'
+            + str(res.get('reason')) + '</code>\n\nدوباره امتحان کن یا به پشتیبانی '
+            'پیام بده: ' + SUPPORT_ID if lang == 'fa' else
+            '❌ <b>Deployment failed.</b>\nReason: <code>' + str(res.get('reason'))
+            + '</code>'), kb_back(lang))
+        return
+
+    sub_tok = pl.new_sub_token()
+    db.update(uid, api_token=token, account_id=res['account_id'],
+              worker_name=res['worker_name'], user_uuid=res['user_uuid'],
+              subdomain=res.get('subdomain'), worker_host=res['host'],
+              custom_host=custom_hostname if res.get('used_cdn') else None,
+              zone_id=zone_id if res.get('used_cdn') else None,
+              used_cdn=1 if res.get('used_cdn') else 0,
+              proxyip=res.get('proxyip'), probe_token=res.get('probe_token'),
+              sub_token=sub_tok, sub_b64=res['sub_b64'],
+              links_json=json.dumps(res['links']),
+              best_address=res.get('best_address'), best_port=res.get('best_port'),
+              best_latency=res.get('best_latency'))
+    db.log_event(uid, 'build', round(time.time() - t0, 1), res['host'])
+
+    meta = nu.operator(db.operator_of(uid))
+    op_label = meta['fa'] if lang == 'fa' else meta['label']
+    await edit(msg, tx.success(lang, res, op_label), kb_panel(lang))
+
+    row = db.panel_of(uid)
+    url = sub_url(row)
+    tail = ['🔗 <b>لینک اشتراک تو</b>' if lang == 'fa' else '🔗 <b>Your subscription</b>',
+            tx.LINE]
+    tail.append('<code>' + (url or row.get('sub_b64') or '') + '</code>')
+    tail.append('')
+    tail.append('📦 <b>کانفیگ‌های برتر:</b>' if lang == 'fa' else '📦 <b>Top configs:</b>')
+    for x in (res['links'] or [])[:5]:
+        tail.append('<code>' + x + '</code>')
+    await client.send_message(uid, tx.sign('\n'.join(tail)),
+                              parse_mode=enums.ParseMode.HTML,
+                              disable_web_page_preview=True)
