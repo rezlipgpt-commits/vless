@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""AutoVless v3 | Entry point for Ubuntu VPS.
+"""AutoVless v4 | Entry point for Ubuntu VPS.
 
   python3 main.py            -> ربات + وب‌سرور + همه‌ی دیمن‌ها
-  python3 main.py --scan     -> فقط یک دور اسکن و گزارش (برای تست سرعت)
+  python3 main.py --scan     -> فقط یک دور اسکن و گزارش
   python3 main.py --doctor   -> بررسی سلامت نصب و تنظیمات
 """
 import json
@@ -10,10 +10,23 @@ import sys
 import threading
 import time
 
+# مهم: باید قبل از import config اجرا شود، چون config مقادیر env را هنگام import می‌خواند.
+try:
+    import env_loader
+    env_loader.load()
+except Exception:
+    pass
+
+try:
+    import uvloop  # type: ignore
+    uvloop.install()
+except Exception:
+    pass
+
 
 def banner():
     print('=' * 58)
-    print('  AutoVless v3  |  Turbo edition for Ubuntu VPS')
+    print('  AutoVless v4  |  Turbo edition for Ubuntu VPS')
     print('  By ARjey(tm)')
     print('=' * 58)
 
@@ -58,6 +71,15 @@ def scan_once():
     return 0
 
 
+def _background_warmups():
+    """گرم‌سازی‌هایی که قبلا استارت ربات را چندین ثانیه عقب می‌انداختند."""
+    try:
+        import cf_deploy
+        cf_deploy.prewarm()
+    except Exception:
+        pass
+
+
 def main():
     import config
     if '--doctor' in sys.argv:
@@ -80,19 +102,22 @@ def main():
     import web
 
     db.init()
+    ipcache.init()
+    px.init()
     print('[db] ready')
 
-    # استخر گرم را همین ابتدا پر می‌کنیم تا اولین کاربر هم سریع سرویس بگیرد
-    print('[cache] warming clean-IP pool ...')
+    print('[cache] starting clean-IP daemon ...')
     ipcache.start_daemon()
     print('[cache]', json.dumps(ipcache.stats(), ensure_ascii=False))
 
-    print('[relay] warming ProxyIP pool ...')
-    px.start_daemon()
+    print('[relay] starting ProxyIP daemon ...')
+    px.start_daemon(boot_blocking=False)
     print('[relay]', json.dumps(px.stats(), ensure_ascii=False))
 
     autoheal.start_daemon()
     print('[autoheal] daemon started')
+
+    threading.Thread(target=_background_warmups, daemon=True, name='prewarm').start()
 
     if config.ENABLE_WEB:
         threading.Thread(target=web.run, daemon=True, name='web').start()

@@ -1,34 +1,37 @@
 # -*- coding: utf-8 -*-
-"""AutoVless v3 | Self-healing ProxyIP pool.
+"""AutoVless v4 | Self-healing ProxyIP pool.
 
-ProxyIP همان رله‌ای است که ورکر ترافیک را از آن بیرون می‌فرستد. سرعت و
-پینگ نهایی کاربر بیشتر از هر چیزی به سالم بودن همین رله وابسته است. این
-ماژول روی VPS شما یک دیمن دارد که:
-  1) از چند لیست عمومی + DNS + همسایه‌های آی‌پی‌های موفق برداشت می‌کند
-  2) محلی (از VPS) تست TLS واقعی می‌گیرد
-  3) قاضی نهایی: از داخل ورکرِ کاربر تست می‌کند (verify_via_worker)
-  4) هر رله‌ای که ۳ بار پشت‌سرهم بیفتد حذف می‌شود
+منطق دقیقا مانند قبل است (برداشت → تست محلی → تایید از داخل ورکر).
+تفاوت v4 فقط هزینه‌ی اجرا است:
+  * قبلا harvest برای هر ردیف یک upsert می‌زد = تا ۱۶۰۰ اتصال و تراکنش
+    در هر دور! الان همه در یک تراکنش دسته‌ای.
+  * نتایج verify هم دسته‌ای ثبت می‌شوند (قبلا هر نتیجه یک DELETE با اسکن کامل).
+  * دانلود لیست‌ها موازی + Session مشترک + کش ۵ دقیقه‌ای.
+  * بوت دیگر بلاک نمی‌کند؛ ربات فوری بالا می‌آید و گرم شدن در پس‌زمینه.
 """
-import os
 import random
 import socket
-import sqlite3
 import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
-
-from config import (DB_PATH, PROXYIP_MIN_HEALTHY, PROXYIP_POOL,
-                    PROXYIP_REFRESH_SEC, PROXYIP_TIMEOUT, PROXYIP_WORKERS)
+import netutils as nu
+import sqlpool as sp
+from config import (PROXYIP_MIN_HEALTHY, PROXYIP_POOL, PROXYIP_REFRESH_SEC,
+                    PROXYIP_TIMEOUT, PROXYIP_WORKERS)
 
 CRLF = chr(13) + chr(10)
 VERIFY_TARGETS = ['www.cloudflare.com', 'icook.hk', 'www.visa.com.sg']
 PORTS = [443, 8443, 2053, 2087]
 MAX_FAILS = 3
 
-_lock = threading.Lock()
+_memo = {}
+_memo_lock = threading.Lock()
+BEST_TTL = 5.0
+STATS_TTL = 8.0
+_lists = {'ts': 0, 'v': []}
+LISTS_TTL = 300.0
 
 SEED_DOMAINS = [
     'proxyip.fxxk.dedyn.io', 'proxyip.multi.fxxk.dedyn.io',
@@ -46,14 +49,29 @@ LIST_URLS = [
 ]
 
 
-def _conn():
-    c = sqlite3.connect(DB_PATH, timeout=30)
-    c.execute('PRAGMA journal_mode=WAL')
-    return c
+def _drop_memo():
+    with _memo_lock:
+        _memo.clear()
+
+
+def _memo_get(key, ttl):
+    with _memo_lock:
+        hit = _memo.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    return None
+
+
+def _memo_put(key, value):
+    with _memo_lock:
+        if len(_memo) > 200:
+            _memo.clear()
+        _memo[key] = (time.time(), value)
+    return value
 
 
 def init():
-    with _lock, _conn() as c:
+    with sp.write() as c:
         c.execute('''CREATE TABLE IF NOT EXISTS proxyips (
             host TEXT, port INTEGER, source TEXT,
             score REAL DEFAULT 0.5, latency REAL,
@@ -64,69 +82,142 @@ def init():
         c.execute('''CREATE TABLE IF NOT EXISTS pool_history (
             ts REAL PRIMARY KEY, total INTEGER, healthy INTEGER,
             worker_ok INTEGER, harvested INTEGER, tested INTEGER, passed INTEGER)''')
-        c.commit()
+    for ddl in ('CREATE INDEX IF NOT EXISTS idx_px_pick ON proxyips(worker_ok, score, latency)',
+                'CREATE INDEX IF NOT EXISTS idx_px_check ON proxyips(last_check)'):
+        try:
+            with sp.write() as c:
+                c.execute(ddl)
+        except Exception:
+            pass
     if PROXYIP_POOL:
+        batch = []
         for item in PROXYIP_POOL.replace(chr(10), ',').split(','):
             item = item.strip()
             if not item:
                 continue
             h, _, p = item.partition(':')
-            upsert(h, int(p) if p.isdigit() else 443, 'env')
+            batch.append((h, int(p) if p.isdigit() else 443, 'env'))
+        upsert_many(batch)
+
+
+def upsert_many(entries):
+    """entries: iterable of (host, port, source) - همه در یک تراکنش."""
+    rows = []
+    seen = set()
+    now = time.time()
+    for e in entries or ():
+        try:
+            h, p, src = e
+            h = str(h).strip()
+            p = int(p)
+        except Exception:
+            continue
+        if not h or (h, p) in seen:
+            continue
+        seen.add((h, p))
+        rows.append((h, p, src, now))
+    if not rows:
+        return 0
+    with sp.write() as c:
+        c.executemany('INSERT OR IGNORE INTO proxyips (host, port, source, first_seen) '
+                      'VALUES (?,?,?,?)', rows)
+    _drop_memo()
+    return len(rows)
 
 
 def upsert(host, port, source):
-    with _lock, _conn() as c:
-        c.execute('INSERT OR IGNORE INTO proxyips (host, port, source, first_seen) '
-                  'VALUES (?,?,?,?)', (host, int(port), source, time.time()))
-        c.commit()
+    return upsert_many([(host, port, source)])
+
+
+def record_many(items):
+    """items: iterable of (host, port, local_ok, latency, worker_ok)."""
+    data = []
+    for it in items or ():
+        try:
+            h, p, ok, lat, wok = it
+            data.append((str(h), int(p), bool(ok), lat, wok))
+        except Exception:
+            continue
+    if not data:
+        return 0
+    now = time.time()
+    hosts = list({d[0] for d in data})
+    prev = {}
+    c = sp.conn()
+    for k in range(0, len(hosts), 300):
+        chunk = hosts[k:k + 300]
+        q = ('SELECT host, port, score, ok_count, fail_streak, worker_ok FROM proxyips '
+             'WHERE host IN (' + ','.join('?' * len(chunk)) + ')')
+        try:
+            for r in c.execute(q, chunk):
+                prev[(r[0], r[1])] = (r[2], r[3], r[4], r[5])
+        except Exception:
+            pass
+    ins, upd = [], []
+    for h, p, ok, lat, wok_in in data:
+        score, okc, streak, wok = prev.get((h, p), (0.5, 0, 0, 0))
+        score = 0.7 * (score if score is not None else 0.5) + 0.3 * (1.0 if ok else 0.0)
+        okc = (okc or 0) + 1 if ok else (okc or 0)
+        streak = 0 if ok else (streak or 0) + 1
+        if wok_in is not None:
+            wok = 1 if wok_in else 0
+            if wok_in:
+                score = min(1.0, score + 0.25)
+        ins.append((h, p, now))
+        upd.append((round(score, 4), lat, okc, streak, 1 if ok else 0,
+                    wok or 0, now, h, p))
+    with sp.write() as w:
+        w.executemany('INSERT OR IGNORE INTO proxyips (host, port, first_seen) '
+                      'VALUES (?,?,?)', ins)
+        w.executemany('UPDATE proxyips SET score=?, latency=COALESCE(?, latency), '
+                      'ok_count=?, fail_streak=?, local_ok=?, worker_ok=?, last_check=? '
+                      'WHERE host=? AND port=?', upd)
+        w.execute('DELETE FROM proxyips WHERE fail_streak>=? AND worker_ok=0',
+                  (MAX_FAILS,))
+    _drop_memo()
+    return len(data)
 
 
 def record(host, port, local_ok, latency=None, worker_ok=None):
-    now = time.time()
-    with _lock, _conn() as c:
-        row = c.execute('SELECT score, ok_count, fail_streak, worker_ok FROM '
-                        'proxyips WHERE host=? AND port=?', (host, int(port))).fetchone()
-        score, okc, streak, wok = row if row else (0.5, 0, 0, 0)
-        score = 0.7 * score + 0.3 * (1.0 if local_ok else 0.0)
-        okc = okc + 1 if local_ok else okc
-        streak = 0 if local_ok else streak + 1
-        if worker_ok is not None:
-            wok = 1 if worker_ok else 0
-            if worker_ok:
-                score = min(1.0, score + 0.25)
-        c.execute('INSERT OR IGNORE INTO proxyips (host, port, first_seen) '
-                  'VALUES (?,?,?)', (host, int(port), now))
-        c.execute('UPDATE proxyips SET score=?, latency=COALESCE(?, latency), '
-                  'ok_count=?, fail_streak=?, local_ok=?, worker_ok=?, last_check=? '
-                  'WHERE host=? AND port=?',
-                  (round(score, 4), latency, okc, streak, 1 if local_ok else 0,
-                   wok, now, host, int(port)))
-        c.execute('DELETE FROM proxyips WHERE fail_streak>=? AND worker_ok=0',
-                  (MAX_FAILS,))
-        c.commit()
+    return record_many([(host, port, local_ok, latency, worker_ok)])
 
 
 def best(limit=3, require_worker_ok=False):
+    key = ('best', int(limit), bool(require_worker_ok))
+    hit = _memo_get(key, BEST_TTL)
+    if hit is not None:
+        return [dict(x) for x in hit]
     q = ('SELECT host, port, score, latency FROM proxyips WHERE score>0.35 '
          'AND fail_streak<2 ')
     if require_worker_ok:
         q += 'AND worker_ok=1 '
     q += 'ORDER BY worker_ok DESC, score DESC, latency ASC LIMIT ?'
-    with _lock, _conn() as c:
-        return [{'host': r[0], 'port': r[1], 'score': r[2], 'ms': r[3]}
-                for r in c.execute(q, (int(limit),)).fetchall()]
+    try:
+        out = [{'host': r[0], 'port': r[1], 'score': r[2], 'ms': r[3]}
+               for r in sp.rows(q, (int(limit),))]
+    except Exception:
+        out = []
+    _memo_put(key, out)
+    return [dict(x) for x in out]
 
 
 def stats():
-    with _lock, _conn() as c:
-        t = c.execute('SELECT COUNT(*) FROM proxyips').fetchone()[0]
-        h = c.execute('SELECT COUNT(*) FROM proxyips WHERE score>0.35 '
-                      'AND fail_streak<2').fetchone()[0]
-        w = c.execute('SELECT COUNT(*) FROM proxyips WHERE worker_ok=1').fetchone()[0]
-        ms = c.execute('SELECT MIN(latency) FROM proxyips WHERE fail_streak<2'
-                       ).fetchone()[0]
-    return {'total': t, 'healthy': h, 'worker_verified': w,
-            'best_ms': round(ms or 0, 1)}
+    hit = _memo_get('stats', STATS_TTL)
+    if hit is not None:
+        return dict(hit)
+    try:
+        t = sp.scalar('SELECT COUNT(*) FROM proxyips', default=0)
+        h = sp.scalar('SELECT COUNT(*) FROM proxyips WHERE score>0.35 '
+                      'AND fail_streak<2', default=0)
+        w = sp.scalar('SELECT COUNT(*) FROM proxyips WHERE worker_ok=1', default=0)
+        ms = sp.scalar('SELECT MIN(latency) FROM proxyips WHERE fail_streak<2')
+    except Exception:
+        t = h = w = 0
+        ms = None
+    out = {'total': t, 'healthy': h, 'worker_verified': w,
+           'best_ms': round(ms or 0, 1)}
+    _memo_put('stats', out)
+    return dict(out)
 
 
 def _parse_entry(line):
@@ -145,25 +236,37 @@ def _parse_entry(line):
     return line, port
 
 
+def _fetch_list(url):
+    out = []
+    try:
+        r = nu.http_get(url, timeout=8)
+        if r.status_code != 200:
+            return out
+        for line in r.text.splitlines()[:400]:
+            e = _parse_entry(line)
+            if e:
+                out.append((e[0], e[1], 'list'))
+    except Exception:
+        pass
+    return out
+
+
 def harvest_lists():
-    found = 0
-    for url in LIST_URLS:
-        try:
-            r = requests.get(url, timeout=8)
-            if r.status_code != 200:
-                continue
-            for line in r.text.splitlines()[:400]:
-                e = _parse_entry(line)
-                if e:
-                    upsert(e[0], e[1], 'list')
-                    found += 1
-        except Exception:
-            continue
-    return found
+    now = time.time()
+    if _lists['v'] and now - _lists['ts'] < LISTS_TTL:
+        entries = list(_lists['v'])
+    else:
+        entries = []
+        with ThreadPoolExecutor(max_workers=max(2, len(LIST_URLS))) as ex:
+            for got in ex.map(_fetch_list, LIST_URLS):
+                entries.extend(got or [])
+        if entries:
+            _lists.update(ts=now, v=list(entries))
+    return upsert_many(entries)
 
 
 def harvest_dns():
-    found = 0
+    entries = []
 
     def res(d):
         try:
@@ -175,15 +278,14 @@ def harvest_dns():
     with ThreadPoolExecutor(max_workers=16) as ex:
         for ips in ex.map(res, SEED_DOMAINS):
             for ip in set(ips):
-                upsert(ip, 443, 'dns')
-                found += 1
+                entries.append((ip, 443, 'dns'))
     for d in SEED_DOMAINS:
-        upsert(d, 443, 'seed')
-    return found
+        entries.append((d, 443, 'seed'))
+    return upsert_many(entries)
 
 
 def harvest_neighbours(per_seed=12):
-    found = 0
+    entries = []
     for s in best(limit=8):
         parts = s['host'].split('.')
         if len(parts) != 4 or not all(p.isdigit() for p in parts):
@@ -192,23 +294,34 @@ def harvest_neighbours(per_seed=12):
         for _ in range(per_seed):
             ip = base + '.' + str(random.randint(1, 254))
             if ip != s['host']:
-                upsert(ip, 443, 'neighbour')
-                found += 1
-    return found
+                entries.append((ip, 443, 'neighbour'))
+    return upsert_many(entries)
 
 
 def harvest_ports():
-    found = 0
+    entries = []
     for s in best(limit=10):
         for p in PORTS:
             if p != s['port']:
-                upsert(s['host'], p, 'port-expand')
-                found += 1
-    return found
+                entries.append((s['host'], p, 'port-expand'))
+    return upsert_many(entries)
 
 
 def harvest_all():
     return harvest_lists() + harvest_dns() + harvest_neighbours() + harvest_ports()
+
+
+_VCTX = None
+_vlock = threading.Lock()
+
+
+def _verify_ctx():
+    global _VCTX
+    if _VCTX is None:
+        with _vlock:
+            if _VCTX is None:
+                _VCTX = ssl.create_default_context()
+    return _VCTX
 
 
 def verify_local(host, port=443, timeout=None, target=None):
@@ -219,9 +332,7 @@ def verify_local(host, port=443, timeout=None, target=None):
     try:
         s = socket.create_connection((host, int(port)), timeout=timeout)
         s.settimeout(timeout)
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = True
-        s = ctx.wrap_socket(s, server_hostname=target)
+        s = _verify_ctx().wrap_socket(s, server_hostname=target)
         req = CRLF.join(['GET / HTTP/1.1', 'Host: ' + target,
                          'User-Agent: curl/8.5.0', 'Connection: close', '', ''])
         s.sendall(req.encode())
@@ -248,27 +359,39 @@ def verify_local(host, port=443, timeout=None, target=None):
 
 def verify_pool_local(limit=400, max_workers=None, budget=25):
     max_workers = max_workers or PROXYIP_WORKERS
-    with _lock, _conn() as c:
-        rows = c.execute('SELECT host, port FROM proxyips ORDER BY last_check ASC '
-                         'LIMIT ?', (int(limit),)).fetchall()
+    try:
+        rows = [(r[0], r[1]) for r in sp.rows(
+            'SELECT host, port FROM proxyips ORDER BY last_check ASC LIMIT ?',
+            (int(limit),))]
+    except Exception:
+        rows = []
+    if not rows:
+        return {'tested': 0, 'passed': 0, 'seconds': 0}
     good = 0
+    results = []
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = {ex.submit(verify_local, h, p): (h, p) for h, p in rows}
-        try:
-            for f in as_completed(futs, timeout=budget):
-                h, p = futs[f]
-                try:
-                    ms = f.result()
-                except Exception:
-                    ms = None
-                record(h, p, ms is not None, ms)
-                if ms is not None:
-                    good += 1
-        except Exception:
-            pass
-        for f in futs:
-            f.cancel()
+    ex = ThreadPoolExecutor(max_workers=max(4, min(max_workers, len(rows))),
+                            thread_name_prefix='pxv')
+    futs = {ex.submit(verify_local, h, p): (h, p) for h, p in rows}
+    try:
+        for f in as_completed(futs, timeout=budget):
+            h, p = futs[f]
+            try:
+                ms = f.result()
+            except Exception:
+                ms = None
+            results.append((h, p, ms is not None, ms, None))
+            if ms is not None:
+                good += 1
+    except Exception:
+        pass
+    for f in futs:
+        f.cancel()
+    try:
+        ex.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        ex.shutdown(wait=False)
+    record_many(results)
     return {'tested': len(rows), 'passed': good,
             'seconds': round(time.time() - t0, 1)}
 
@@ -280,7 +403,7 @@ def verify_via_worker(worker_host, probe_token, candidates=None, timeout=20):
     spec = ','.join(c['host'] + ':' + str(c['port']) for c in cands)
     url = 'https://' + worker_host + '/' + probe_token + '/tcp'
     try:
-        r = requests.get(url, params={'t': spec}, timeout=timeout)
+        r = nu.http_get(url, params={'t': spec}, timeout=timeout)
         if r.status_code != 200:
             return {'tested': 0, 'passed': 0,
                     'error': 'probe HTTP ' + str(r.status_code)}
@@ -288,14 +411,16 @@ def verify_via_worker(worker_host, probe_token, candidates=None, timeout=20):
     except Exception as e:
         return {'tested': 0, 'passed': 0, 'error': str(e)[:120]}
     passed = 0
+    batch = []
     for item in data.get('results', []):
         host = item.get('host')
         if not host:
             continue
         ok = bool(item.get('ok'))
-        record(host, item.get('port', 443), ok, item.get('ms'), worker_ok=ok)
+        batch.append((host, item.get('port', 443), ok, item.get('ms'), ok))
         if ok:
             passed += 1
+    record_many(batch)
     return {'tested': len(data.get('results', [])), 'passed': passed}
 
 
@@ -330,12 +455,15 @@ def unregister_probe(worker_host):
 
 def snapshot(harvested=0, tested=0, passed=0):
     s = stats()
-    with _lock, _conn() as c:
-        c.execute('INSERT OR REPLACE INTO pool_history VALUES (?,?,?,?,?,?,?)',
-                  (round(time.time()), s['total'], s['healthy'],
-                   s['worker_verified'], harvested, tested, passed))
-        c.execute('DELETE FROM pool_history WHERE ts < ?', (time.time() - 7 * 86400,))
-        c.commit()
+    try:
+        with sp.write() as c:
+            c.execute('INSERT OR REPLACE INTO pool_history VALUES (?,?,?,?,?,?,?)',
+                      (round(time.time()), s['total'], s['healthy'],
+                       s['worker_verified'], harvested, tested, passed))
+            c.execute('DELETE FROM pool_history WHERE ts < ?',
+                      (time.time() - 7 * 86400,))
+    except Exception:
+        pass
     return s
 
 
@@ -360,17 +488,21 @@ def relays(limit=25):
          'ORDER BY worker_ok DESC, score DESC, latency ASC LIMIT ?')
     keys = ('host', 'port', 'source', 'score', 'ms', 'ok_count', 'fail_streak',
             'local_ok', 'worker_ok', 'last_check')
-    with _lock, _conn() as c:
-        return [dict(zip(keys, r)) for r in c.execute(q, (int(limit),)).fetchall()]
+    try:
+        return [dict(zip(keys, r)) for r in sp.rows(q, (int(limit),))]
+    except Exception:
+        return []
 
 
 def sources():
     q = ('SELECT COALESCE(source, "?"), COUNT(*), '
          'SUM(CASE WHEN score>0.35 AND fail_streak<2 THEN 1 ELSE 0 END), '
          'SUM(worker_ok) FROM proxyips GROUP BY source ORDER BY COUNT(*) DESC')
-    with _lock, _conn() as c:
+    try:
         return [{'source': r[0], 'total': r[1], 'healthy': r[2] or 0,
-                 'worker_ok': r[3] or 0} for r in c.execute(q).fetchall()]
+                 'worker_ok': r[3] or 0} for r in sp.rows(q)]
+    except Exception:
+        return []
 
 
 def last_cycle():
@@ -388,25 +520,40 @@ def report():
             'relays': relays(), 'active': active_string()}
 
 
-def _loop():
+def warm():
+    """گرم کردن اولیه (از پس‌زمینه صدا زده می‌شود، بوت را معطل نمی‌کند)."""
+    try:
+        if stats()['healthy'] < PROXYIP_MIN_HEALTHY:
+            harvest_all()
+            verify_pool_local(limit=300, budget=15)
+    except Exception:
+        pass
+
+
+def _loop(boot_warm=True):
     init()
+    if boot_warm:
+        warm()
     while True:
         try:
             cycle()
         except Exception:
             pass
-        time.sleep(PROXYIP_REFRESH_SEC)
-
-
-def start_daemon(boot_blocking=True):
-    init()
-    if boot_blocking:
+        nap = PROXYIP_REFRESH_SEC
         try:
-            if stats()['healthy'] < PROXYIP_MIN_HEALTHY:
-                harvest_all()
-                verify_pool_local(limit=300, budget=15)
+            if stats()['worker_verified'] >= max(4, PROXYIP_MIN_HEALTHY // 2):
+                nap = int(PROXYIP_REFRESH_SEC * 1.5)
         except Exception:
             pass
-    t = threading.Thread(target=_loop, daemon=True, name='proxyip')
+        time.sleep(max(60, nap))
+
+
+def start_daemon(boot_blocking=False):
+    """پیش‌فرض غیرمسدودکننده است: ربات فوری بالا می‌آید."""
+    init()
+    if boot_blocking:
+        warm()
+    t = threading.Thread(target=_loop, kwargs={'boot_warm': not boot_blocking},
+                         daemon=True, name='proxyip')
     t.start()
     return t

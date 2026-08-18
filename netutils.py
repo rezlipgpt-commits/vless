@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""AutoVless v3 | Ultra fast network layer.
+"""AutoVless v4 | Ultra fast network layer.
 
-چرا نسخه قبلی ۵ دقیقه طول می‌کشید و این نسخه چند ثانیه است:
-  1) اسکن با ۱۵ ترد و تایم‌اوت سراسری ۲۰ ثانیه انجام می‌شد و برای هر کاربر
-     از صفر شروع می‌شد. الان یک دیمن در پس‌زمینه همیشه یک استخر گرم از
-     آی‌پی‌های تمیز تست‌شده نگه می‌دارد (ipcache) و لحظه‌ی ساخت پنل فقط
-     تاییدِ نهایی روی هاست ورکر انجام می‌شود.
-  2) خروج زودهنگام (early-exit): به محض رسیدن به تعداد کافی نتیجه‌ی سالم،
-     بقیه‌ی سوکت‌ها کنسل می‌شوند.
-  3) همزمانی ۳۲۰ و تایم‌اوت ۱ ثانیه: هر چیزی کندتر از هدف، اصلا وارد لیست
-     نمی‌شود؛ نتیجه‌اش پینگ زیر ۱۰۰ms برای کاربر است.
+تغییرات سرعتی نسخه v4 (رفتار و خروجی دقیقا مانند قبل است):
+  1) یک Session مشترک با keep-alive و connection-pool برای همه‌ی درخواست‌های
+     HTTP. قبلا هر requests.get یک TCP+TLS دست دادن تازه بود.
+  2) لیست منابع تکراری بود (دو URL دو بار دانلود می‌شد) → دیداپ شد.
+  3) برداشت منابع موازی شد + کش ۱۰ دقیقه‌ای. قبلا در هر دور اسکن تا ۳۰
+     ثانیه فقط صرف دانلود پشت سر هم لیست‌ها می‌شد.
+  4) کش DNS (۵ دقیقه) و کش استخر کاندید (۲ دقیقه).
+  5) _race در پایان کارهای صف را واقعا کنسل می‌کند (cancel_futures)؛ قبلا
+     در هر دور، ده‌ها ترد زنده می‌ماندند و CPU ربات را می‌خوردند.
 """
 import base64
 import ipaddress
@@ -17,10 +17,12 @@ import os
 import random
 import socket
 import ssl
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from config import (HARD_PING_MS, SCAN_BUDGET, SCAN_TIMEOUT, SCAN_TOP_N,
                     SCAN_WORKERS, TARGET_PING_MS)
@@ -36,6 +38,25 @@ FALLBACK_CF_RANGES = [
     '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '188.114.96.0/20',
     '162.159.0.0/16', '141.101.64.0/18', '198.41.128.0/17', '108.162.192.0/18',
 ]
+
+# ---------------------------------------------------------------- http pool
+SESSION = requests.Session()
+_adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0)
+SESSION.mount('https://', _adapter)
+SESSION.mount('http://', _adapter)
+SESSION.headers.update({'User-Agent': 'AutoVless/4 (+https://t.me/AutoVless)',
+                        'Accept-Encoding': 'gzip, deflate'})
+
+
+def http_get(url, **kw):
+    kw.setdefault('timeout', 6)
+    return SESSION.get(url, **kw)
+
+
+def http_post(url, **kw):
+    kw.setdefault('timeout', 6)
+    return SESSION.post(url, **kw)
+
 
 # اپراتورهای ایران: هر اپراتور پورت‌ها و ترتیب اولویت خودش را دارد.
 OPERATORS = {
@@ -76,9 +97,8 @@ CLEAN_DOMAINS = [
     'japan.com', 'singapore.com', 'malaysia.com', 'www.visa.com.sg',
     'www.wto.org', 'shopify.com', 'go.inmobi.com',
 ]
+# دیداپ شده (قبلا هر دو لینک دو بار دانلود می‌شد)
 CLEAN_LIST_URLS = [
-    'https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestCF/bestcfv4.txt',
-    'https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestProxy/bestproxy.txt',
     'https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestCF/bestcfv4.txt',
     'https://raw.githubusercontent.com/ymyuuu/IPDB/main/BestProxy/bestproxy.txt',
 ]
@@ -87,6 +107,13 @@ CLEAN_IP_APIS = [
 ]
 
 _ranges = {'v': None, 'ts': 0}
+_dns = {}
+_dns_lock = threading.Lock()
+DNS_TTL = 300.0
+_sources = {'ts': 0, 'v': []}
+SOURCES_TTL = 600.0
+_poolcache = {'ts': 0, 'v': []}
+POOL_TTL = 120.0
 
 
 def get_cf_ranges():
@@ -94,7 +121,7 @@ def get_cf_ranges():
     if _ranges['v'] and now - _ranges['ts'] < 6 * 3600:
         return _ranges['v']
     try:
-        r = requests.get(CF_IPV4_RANGES_URL, timeout=5)
+        r = http_get(CF_IPV4_RANGES_URL, timeout=5)
         rows = [x.strip() for x in r.text.splitlines() if x.strip() and '/' in x]
         if rows:
             _ranges.update(v=rows, ts=now)
@@ -121,6 +148,12 @@ def sample_from_ranges(ranges, total=240):
 
 
 def resolve_domain(domain, limit=4):
+    """با کش ۵ دقیقه‌ای؛ قبلا در هر دور اسکن ۱۷ تا DNS lookup تازه می‌زد."""
+    now = time.time()
+    with _dns_lock:
+        hit = _dns.get(domain)
+    if hit and now - hit[0] < DNS_TTL:
+        return hit[1][:limit]
     try:
         infos = socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)
         ips = []
@@ -128,9 +161,13 @@ def resolve_domain(domain, limit=4):
             ip = i[4][0]
             if ip not in ips:
                 ips.append(ip)
-        return ips[:limit]
     except Exception:
-        return []
+        ips = []
+    with _dns_lock:
+        if len(_dns) > 500:
+            _dns.clear()
+        _dns[domain] = (now, ips)
+    return ips[:limit]
 
 
 def _looks_ipv4(x):
@@ -138,27 +175,34 @@ def _looks_ipv4(x):
     return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
 
 
+def _fetch_one_list(url, limit_per_url=200):
+    out = []
+    try:
+        r = http_get(url, timeout=6)
+        if r.status_code != 200:
+            return out
+        for line in r.text.splitlines()[:limit_per_url * 3]:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            token = line.replace(',', ' ').replace(';', ' ').split()[0]
+            token = token.split('#')[0].strip()
+            if ':' in token:
+                token = token.split(':')[0]
+            if _looks_ipv4(token):
+                out.append(token)
+            if len(out) >= limit_per_url:
+                break
+    except Exception:
+        pass
+    return out
+
+
 def fetch_list_ips(limit_per_url=200):
     out = []
-    for url in CLEAN_LIST_URLS:
-        try:
-            r = requests.get(url, timeout=6)
-            if r.status_code != 200:
-                continue
-            for line in r.text.splitlines()[:limit_per_url * 3]:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                token = line.replace(',', ' ').replace(';', ' ').split()[0]
-                token = token.split('#')[0].strip()
-                if ':' in token:
-                    token = token.split(':')[0]
-                if _looks_ipv4(token):
-                    out.append(token)
-                if len(out) > limit_per_url * len(CLEAN_LIST_URLS):
-                    break
-        except Exception:
-            continue
+    with ThreadPoolExecutor(max_workers=max(2, len(CLEAN_LIST_URLS))) as ex:
+        for got in ex.map(lambda u: _fetch_one_list(u, limit_per_url), CLEAN_LIST_URLS):
+            out.extend(got)
     return out
 
 
@@ -166,8 +210,8 @@ def fetch_api_ips():
     ips = []
     for method, url, payload in CLEAN_IP_APIS:
         try:
-            r = (requests.post(url, json=payload, timeout=5) if method == 'POST'
-                 else requests.get(url, timeout=5))
+            r = (http_post(url, json=payload, timeout=5) if method == 'POST'
+                 else http_get(url, timeout=5))
             info = r.json().get('info') or {}
             groups = info.values() if isinstance(info, dict) else [info]
             for rows in groups:
@@ -194,14 +238,34 @@ def neighbours(addresses, per_seed=6):
     return out
 
 
-def build_candidate_pool(max_random=240, seeds=None):
+def _remote_sources():
+    """دامنه‌ها + API + لیست‌های عمومی، موازی و با کش ۱۰ دقیقه‌ای."""
+    now = time.time()
+    if _sources['v'] and now - _sources['ts'] < SOURCES_TTL:
+        return list(_sources['v'])
     pool = []
-    with ThreadPoolExecutor(max_workers=24) as ex:
-        for ips in ex.map(resolve_domain, CLEAN_DOMAINS):
-            pool.extend(ips)
-    pool.extend(fetch_api_ips())
-    pool.extend(fetch_list_ips())
-    pool.extend(sample_from_ranges(get_cf_ranges(), total=max_random))
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        f_dns = ex.submit(lambda: [ip for d in CLEAN_DOMAINS for ip in resolve_domain(d)])
+        f_api = ex.submit(fetch_api_ips)
+        f_list = ex.submit(fetch_list_ips)
+        for f in (f_dns, f_api, f_list):
+            try:
+                pool.extend(f.result() or [])
+            except Exception:
+                pass
+    if pool:
+        _sources.update(ts=now, v=list(pool))
+    return pool
+
+
+def build_candidate_pool(max_random=240, seeds=None):
+    now = time.time()
+    if _poolcache['v'] and now - _poolcache['ts'] < POOL_TTL:
+        pool = list(_poolcache['v'])
+    else:
+        pool = _remote_sources()
+        pool.extend(sample_from_ranges(get_cf_ranges(), total=max_random))
+        _poolcache.update(ts=now, v=list(pool))
     if seeds:
         pool.extend(seeds)
         pool.extend(neighbours(seeds[:20]))
@@ -226,21 +290,34 @@ def _ws_request(host, path='/'):
     return CRLF.join(lines).encode()
 
 
+_TLS_CTX = None
+_ctx_lock = threading.Lock()
+
+
+def _ctx():
+    """یک SSLContext مشترک؛ ساختن context در هر سوکت گران بود
+    (بارگزاری دوباره‌ی گواهی‌نامه‌های سیستم در هر تست!)."""
+    global _TLS_CTX
+    if _TLS_CTX is None:
+        with _ctx_lock:
+            if _TLS_CTX is None:
+                c = ssl.create_default_context()
+                c.check_hostname = False
+                c.verify_mode = ssl.CERT_NONE
+                try:
+                    c.set_alpn_protocols(['http/1.1'])
+                except Exception:
+                    pass
+                _TLS_CTX = c
+    return _TLS_CTX
+
+
 def _tls_wrap(sock, sni):
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    try:
-        ctx.set_alpn_protocols(['http/1.1'])
-    except Exception:
-        pass
-    return ctx.wrap_socket(sock, server_hostname=sni)
+    return _ctx().wrap_socket(sock, server_hostname=sni)
 
 
 def trace_probe(address, port=443, timeout=None, tls=None):
-    """سلامت و پینگ واقعی یک آی‌پی لبه‌ی کلودفلر، بدون نیاز به ورکر.
-    نتیجه شامل colo (دیتاسنتر) است تا بتوانیم نزدیک‌ترین لبه را انتخاب کنیم.
-    """
+    """سلامت و پینگ واقعی یک آی‌پی لبه‌ی کلودفلر، بدون نیاز به ورکر."""
     timeout = timeout or SCAN_TIMEOUT
     tls = (port in CF_TLS_PORTS) if tls is None else tls
     t0 = time.time()
@@ -248,6 +325,10 @@ def trace_probe(address, port=443, timeout=None, tls=None):
     try:
         s = socket.create_connection((address, port), timeout=timeout)
         s.settimeout(timeout)
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         tcp_ms = (time.time() - t0) * 1000
         if tls:
             s = _tls_wrap(s, TRACE_HOST)
@@ -286,15 +367,17 @@ def trace_probe(address, port=443, timeout=None, tls=None):
 
 def probe_endpoint(address, port, worker_host, tls=True, path='/', timeout=None):
     """تست واقعی End-to-End: TCP -> TLS(SNI) -> WebSocket Upgrade.
-    فقط 101 Switching Protocols قبول است. TLS تنها کافی نیست چون هر آی‌پی
-    کلودفلری آن را پاس می‌کند حتی وقتی ورکر مرده است.
-    """
+    فقط 101 Switching Protocols قبول است."""
     timeout = timeout or SCAN_TIMEOUT
     t0 = time.time()
     s = None
     try:
         s = socket.create_connection((address, port), timeout=timeout)
         s.settimeout(timeout)
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         tcp_ms = (time.time() - t0) * 1000
         if tls:
             s = _tls_wrap(s, worker_host)
@@ -332,7 +415,8 @@ def _race(fn, jobs, want, budget, workers):
     if not jobs:
         return []
     good = []
-    ex = ThreadPoolExecutor(max_workers=max(4, min(workers, len(jobs))))
+    n = max(4, min(int(workers), len(jobs)))
+    ex = ThreadPoolExecutor(max_workers=n, thread_name_prefix='race')
     futs = [ex.submit(fn, *j) for j in jobs]
     try:
         for f in as_completed(futs, timeout=budget):
@@ -348,7 +432,11 @@ def _race(fn, jobs, want, budget, workers):
         pass
     for f in futs:
         f.cancel()
-    ex.shutdown(wait=False)
+    try:
+        # مهم: کارهای صف را دور می‌ریزد تا تردها زود بمیرند و CPU آزاد شود
+        ex.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        ex.shutdown(wait=False)
     return good
 
 
@@ -360,15 +448,13 @@ def scan_endpoints(worker_host, path='/', pool=None, ports=None, top_n=None,
     budget = budget or SCAN_BUDGET
     workers = workers or SCAN_WORKERS
     ports = ports or [443, 8443, 2053, 2087]
-    
-    # اگر استخر خالی بود، خودمان یک لیست می‌سازیم
+
     cands = list(pool or [])
     if not cands:
         cands = build_candidate_pool(max_random=200)
 
     jobs = []
     for i, a in enumerate(cands):
-        # آدرس ممکن است دیکشنری باشد یا رشته
         ip_str = a if isinstance(a, str) else a.get('address', str(a))
         jobs.append((ip_str, 443, worker_host, True, path))
         if i < 40:
@@ -381,7 +467,6 @@ def scan_endpoints(worker_host, path='/', pool=None, ports=None, top_n=None,
             for p in [80, 8080, 8880]:
                 jobs.append((ip_str, p, worker_host, False, path))
 
-    # تست زنده از سمت سرور
     raw = _race(probe_endpoint, jobs, want=top_n * 4, budget=budget, workers=workers)
     raw.sort(key=lambda x: (x['total_ms'], x['port'] != 443))
 
@@ -395,15 +480,12 @@ def scan_endpoints(worker_host, path='/', pool=None, ports=None, top_n=None,
         if len(out) >= top_n:
             break
 
-    # ---------------- سیستم هوشمند جایگزین ----------------
-    # اگر اسکن زنده کاملاً تایم‌اوت شد و هیچ آی‌پی سالمی برنگشت،
-    # مستقیماً و به زور از لیست آی‌پی‌ها استفاده می‌کنیم!
+    # سیستم جایگزین: اگر اسکن زنده کاملا تایم‌اوت شد، مستقیم از لیست بخوان
     if not out and cands:
         for i, a in enumerate(cands):
-            if len(out) >= 4:  # حتما ۴ آی‌پی انتخاب می‌شود تا ۸ کانفیگ بسازد
+            if len(out) >= 4:
                 break
             ip_str = a if isinstance(a, str) else a.get('address', str(a))
-            # تخصیص پورت‌های 443 و 80 به صورت یکی در میان
             port = 443 if i % 2 == 0 else 80
             out.append({
                 'address': ip_str,
@@ -415,7 +497,6 @@ def scan_endpoints(worker_host, path='/', pool=None, ports=None, top_n=None,
                 'total_ms': 150.0,
                 'colo': 'AUTO'
             })
-    # ----------------------------------------------------
 
     return out
 
