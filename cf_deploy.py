@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""AutoVless v3 | Cloudflare Worker deployment.
+"""AutoVless v4 | Cloudflare Worker deployment.
 
-نکات حیاتی که نسخه ۱ را می‌کشت و اینجا رعایت شده است:
-  * compatibility_date اجباری است. بدون آن cloudflare:sockets در رانتایم
-    وجود ندارد، ورکر دیپلوی می‌شود ولی هیچ اتصال خروجی نمی‌تواند بزند و
-    همه‌ی کانفیگ‌ها مرده به نظر می‌رسند.
-  * UUID / PROXYIP / TROJAN از طریق bindings تزریق می‌شوند (رجکس فقط بکاپ).
-  * موتور کش می‌شود تا هر کاربر ۲۰ ثانیه منتظر دانلود سورس نماند.
+نکات حیاتی که حفظ شده:
+  * compatibility_date اجباری است، وگرنه cloudflare:sockets در رانتایم نیست.
+  * UUID / PROXYIP / TROJAN از طریق bindings تزریق می‌شوند.
+  * موتور کش می‌شود.
+
+v4: تمام تماس‌های API از یک Session مشترک با keep-alive رد می‌شوند (حدف دست دادن
+    TLS تکراری در هر مرحله‌ی ساخت) و prewarm() موتور را همان اول بالا می‌آورد
+    تا اولین کاربر منتطر دانلود ۲۰۰ کیلوبایتی سورس ورکر نماند.
 """
 import json
 import re
 import threading
 import time
 
-import requests
+from netutils import SESSION
 
 from config import CF_COMPAT_DATE, ENGINE_TTL, ENGINE_URL, WARMUP_DELAY, WARMUP_TRIES
 
@@ -50,7 +52,7 @@ def _download_engine():
     last = 'no mirror reachable'
     for url in [u for u in ENGINE_MIRRORS if u]:
         try:
-            r = requests.get(url, timeout=20)
+            r = SESSION.get(url, timeout=20)
             if r.status_code != 200 or len(r.text) < 5000:
                 last = url + ' -> HTTP ' + str(r.status_code)
                 continue
@@ -65,7 +67,7 @@ def _download_engine():
 
 
 def fetch_engine(force=False):
-    """موتور ورکر با کش حافظه‌ای. تحویل به کاربر چند ثانیه سریع‌تر می‌شود."""
+    """موتور ورکر با کش حافظه‌ای."""
     with _engine_lock:
         fresh = _engine['code'] and (time.time() - _engine['ts'] < ENGINE_TTL)
         if fresh and not force:
@@ -78,6 +80,14 @@ def fetch_engine(force=False):
         _engine.update(code=code, src=src, ts=time.time(),
                        trojan=('trojan' in code.lower()))
         return code, src, None
+
+
+def prewarm():
+    """دانلود موتور در پس‌زمینه، قبل از اولین درخواست کاربر."""
+    try:
+        fetch_engine()
+    except Exception:
+        pass
 
 
 def engine_supports_trojan():
@@ -132,7 +142,7 @@ def upload_worker(token, account_id, worker_name, code, user_uuid, proxyip,
     }
     url = CF + '/accounts/' + account_id + '/workers/scripts/' + worker_name
     try:
-        res = requests.put(url, headers=_h(token, False), files=files, timeout=60)
+        res = SESSION.put(url, headers=_h(token, False), files=files, timeout=60)
     except Exception as e:
         return False, 'upload error: ' + str(e)[:120]
     ok = res.status_code == 200 and res.json().get('success')
@@ -142,7 +152,7 @@ def upload_worker(token, account_id, worker_name, code, user_uuid, proxyip,
 def delete_worker(token, account_id, worker_name):
     url = CF + '/accounts/' + account_id + '/workers/scripts/' + worker_name
     try:
-        res = requests.delete(url, headers=_h(token), timeout=30)
+        res = SESSION.delete(url, headers=_h(token), timeout=30)
         return res.status_code in (200, 204), None
     except Exception as e:
         return False, str(e)[:120]
@@ -152,7 +162,7 @@ def enable_workers_dev(token, account_id, worker_name):
     url = (CF + '/accounts/' + account_id + '/workers/scripts/' + worker_name
            + '/subdomain')
     try:
-        res = requests.post(url, headers=_h(token), json={'enabled': True}, timeout=20)
+        res = SESSION.post(url, headers=_h(token), json={'enabled': True}, timeout=20)
     except Exception as e:
         return False, str(e)[:120]
     ok = res.status_code == 200 and res.json().get('success')
@@ -161,7 +171,7 @@ def enable_workers_dev(token, account_id, worker_name):
 
 def get_account_id(token):
     try:
-        r = requests.get(CF + '/accounts', headers=_h(token), timeout=20)
+        r = SESSION.get(CF + '/accounts', headers=_h(token), timeout=20)
     except Exception as e:
         return None, 'network: ' + str(e)[:100]
     if r.status_code != 200 or not r.json().get('success'):
@@ -174,8 +184,8 @@ def get_account_id(token):
 
 def get_zones(token):
     try:
-        r = requests.get(CF + '/zones?status=active&per_page=50', headers=_h(token),
-                         timeout=20)
+        r = SESSION.get(CF + '/zones?status=active&per_page=50', headers=_h(token),
+                        timeout=20)
         if r.status_code == 200 and r.json().get('success'):
             return r.json().get('result', [])
     except Exception:
@@ -186,13 +196,13 @@ def get_zones(token):
 def ensure_subdomain(token, account_id, seed):
     url = CF + '/accounts/' + account_id + '/workers/subdomain'
     try:
-        r = requests.get(url, headers=_h(token), timeout=20)
+        r = SESSION.get(url, headers=_h(token), timeout=20)
         if r.status_code == 200:
             sub = (r.json().get('result') or {}).get('subdomain')
             if sub:
                 return sub, None
-        r = requests.put(url, headers=_h(token),
-                         json={'subdomain': 'av-' + seed[:8]}, timeout=20)
+        r = SESSION.put(url, headers=_h(token),
+                        json={'subdomain': 'av-' + seed[:8]}, timeout=20)
         if r.status_code == 200 and r.json().get('success'):
             return (r.json().get('result') or {}).get('subdomain'), None
     except Exception as e:
@@ -205,7 +215,7 @@ def attach_custom_domain(token, account_id, worker_name, zone_id, hostname):
     body = {'environment': 'production', 'hostname': hostname,
             'service': worker_name, 'zone_id': zone_id}
     try:
-        res = requests.put(url, headers=_h(token), json=body, timeout=30)
+        res = SESSION.put(url, headers=_h(token), json=body, timeout=30)
     except Exception as e:
         return False, str(e)[:120]
     ok = res.status_code in (200, 201) and res.json().get('success')
@@ -213,8 +223,7 @@ def attach_custom_domain(token, account_id, worker_name, zone_id, hostname):
 
 
 def wait_hostname_ready(hostname, tries=None, delay=None, path='/'):
-    """دامنه‌ی تازه‌ی ورکر به DNS + گواهی لبه نیاز دارد. اگر منتظر نشویم،
-    اولین تست کاربر همیشه شکست می‌خورد و فکر می‌کند کانفیگ خراب است."""
+    """دامنه‌ی تازه‌ی ورکر به DNS + گواهی لبه نیاز دارد."""
     import netutils as nu
     tries = tries or WARMUP_TRIES
     delay = delay if delay is not None else WARMUP_DELAY
