@@ -10,6 +10,13 @@ import sys
 import threading
 import time
 
+# مهم: باید قبل از import config اجرا شود، چون config مقادیر env را هنگام import می‌خواند.
+try:
+    import env_loader
+    env_loader.load()
+except Exception:
+    pass
+
 try:
     import uvloop  # type: ignore
     uvloop.install()
@@ -99,7 +106,6 @@ def main():
     px.init()
     print('[db] ready')
 
-    # استارت سریع: وب و دیمن‌ها در پس‌زمینه گرم می‌شوند، ربات معطل نمی‌ماند.
     print('[cache] starting clean-IP daemon ...')
     ipcache.start_daemon()
     print('[cache]', json.dumps(ipcache.stats(), ensure_ascii=False))
